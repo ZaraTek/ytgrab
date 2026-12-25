@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Paste in a YouTube link and save it as an MP3 or MP4."""
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+YOUTUBE_HOSTS = ("youtube.com", "youtube-nocookie.com")
+
+FORMAT_ARGS = {
+    "mp3": [
+        "--format", "bestaudio",
+        "--extract-audio", "--audio-format", "mp3", "--audio-quality", "0",
+        "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg",
+    ],
+    # Prefer H.264 + AAC, which QuickTime can play, over higher-resolution
+    # VP9/AV1 streams, which it often can't.
+    "mp4": [
+        "--format", "bestvideo*+bestaudio/best",
+        "--format-sort", "vcodec:h264,res,fps,acodec:aac",
+        "--merge-output-format", "mp4", "--remux-video", "mp4",
+        "--embed-metadata",
+    ],
+}
+
+
+def video_id(link):
+    """Return the video ID in a YouTube link, or None if there isn't one."""
+    link = link.strip().strip("'\"")
+    if "://" not in link:
+        link = "https://" + link
+    try:
+        url = urlparse(link)
+        host = (url.hostname or "").removeprefix("www.")
+    except ValueError:
+        return None
+    if url.scheme not in ("http", "https"):
+        return None
+
+    parts = [part for part in url.path.split("/") if part]
+    candidate = ""
+    if host == "youtu.be":
+        candidate = parts[0] if parts else ""
+    elif any(host == h or host.endswith("." + h) for h in YOUTUBE_HOSTS):
+        if parts == ["watch"]:
+            candidate = parse_qs(url.query).get("v", [""])[0]
+        elif len(parts) >= 2 and parts[0] in ("shorts", "live", "embed"):
+            candidate = parts[1]
+    return candidate if VIDEO_ID.fullmatch(candidate) else None
+
+
+def ask_format():
+    while True:
+        answer = input("Format? [1] MP3 (audio)  [2] MP4 (video): ")
+        answer = answer.strip().lower().lstrip(".")
+        if answer in ("1", "mp3"):
+            return "mp3"
+        if answer in ("2", "mp4"):
+            return "mp4"
+        print("Please enter 1 for MP3 or 2 for MP4.")
+
+
+def build_command(vid, fmt, folder):
+    return [
+        "yt-dlp", "--ignore-config", "--no-playlist", "--no-warnings",
+        *FORMAT_ARGS[fmt],
+        "--paths", str(folder),
+        "--output", "%(title).180B [%(id)s].%(ext)s",
+        "--progress", "--no-simulate",
+        "--print", "before_dl:Downloading: %(title)s",
+        "--print", "after_move:Saved: %(filepath)s",
+        "--", f"https://www.youtube.com/watch?v={vid}",
+    ]
+
+
+def download(vid, fmt, folder):
+    ok = subprocess.run(build_command(vid, fmt, folder)).returncode == 0
+    if not ok:
+        print(
+            "Download failed. If this keeps happening, update yt-dlp "
+            "(brew upgrade yt-dlp).",
+            file=sys.stderr,
+        )
+    return ok
+
+
+def interactive(fmt, folder):
+    """Keep asking for links until the user presses Enter on an empty line."""
+    ok = True
+    prompt = "Paste a YouTube link: "
+    while link := input(prompt).strip():
+        if vid := video_id(link):
+            ok = download(vid, fmt or ask_format(), folder) and ok
+            prompt = "\nPaste another link (or press Enter to quit): "
+        else:
+            print("That doesn't look like a link to a YouTube video.")
+    return ok
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="ytgrab", description=__doc__)
+    parser.add_argument(
+        "link", nargs="?", help="YouTube video link (you'll be asked if omitted)"
+    )
+    parser.add_argument(
+        "-f", "--format", choices=("mp3", "mp4"), help="skip the format question"
+    )
+    parser.add_argument(
+        "-o", "--output", type=Path, default=Path("."), metavar="FOLDER",
+        help="where to save (default: current folder)",
+    )
+    args = parser.parse_args()
+
+    missing = [tool for tool in ("yt-dlp", "ffmpeg") if not shutil.which(tool)]
+    if missing:
+        sys.exit(
+            f"ytgrab needs {' and '.join(missing)}. "
+            f"Install with: brew install {' '.join(missing)}"
+        )
+
+    folder = args.output.expanduser().resolve()
+    try:
+        if args.link is None:
+            ok = interactive(args.format, folder)
+        else:
+            vid = video_id(args.link)
+            if not vid:
+                sys.exit("That doesn't look like a link to a YouTube video.")
+            ok = download(vid, args.format or ask_format(), folder)
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+        return 130
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
